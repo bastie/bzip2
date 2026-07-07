@@ -55,3 +55,25 @@ Maxmilian:enwik$ md5sum enwik9.tar.bz2
 0665db0a37cf230f276287b56e7a1275  enwik9.tar.bz2
 Maxmilian:enwik$
 ```
+
+## Compare User Time
+
+*User Time*, the time user wait for ending of process. 
+
+| BZip2          | Version             | enwik9.tar     |      % |
+| -------------- | ------------------- | -------------- | ------ |
+| 1.0.8          | original C          | 0:48,949       | 100.00 |
+| 1.0.8          | parallel Swift      | 0:42,478       |  86.78 |
+| 1.0.8          | parallel, GPU Swift | 0:33,695       |  68.84 |
+
+## Version
+
+### [BZip2 1.0.8 (GPU)](https://github.com/bastie/bzip2/releases/tag/1.0.8_swift-1.1.0)
+
+- BZip2 1.0.8 with GPU support.
+
+### [BZip2 1.0.8 (Parallel)](https://github.com/bastie/bzip2/releases/tag/1.0.8_swift-1.0.0)
+
+- BZip2 1.0.8 ported from C to Swift with AI. It contains also multithreading.
+
+
