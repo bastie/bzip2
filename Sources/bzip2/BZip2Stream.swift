@@ -28,7 +28,13 @@ public enum BZip2 {
 
     /// Compresses `input` into a complete, self-contained `.bz2` byte
     /// stream at the given block-size level (`1...9`, i.e. 100k...900k).
-    public static func compress(_ input: [UInt8], level: Int = 9) async -> [UInt8] {
+    ///
+    /// - Parameter useGPU: when `true`, each block's suffix sort is
+    ///   attempted on the GPU first (see ADR-0007), transparently falling
+    ///   back to the CPU path per block whenever the GPU path declines.
+    ///   Output is bit-identical either way -- this is purely a speedup
+    ///   knob, not a behavior change.
+    public static func compress(_ input: [UInt8], level: Int = 9, useGPU: Bool = false) async -> [UInt8] {
         precondition((1...9).contains(level), "bzip2 block size level must be 1...9")
 
         var master = BitWriter()
@@ -69,7 +75,9 @@ public enum BZip2 {
                         w.writeUInt32(block.blockCRC)
                         w.writeBits(1, 0) // randomised bit: reference encoder never sets this
 
-                        let ptr = BurrowsWheelerTransform.sortedRotations(of: block.bytes)
+                        let ptr = useGPU
+                            ? BurrowsWheelerTransform.sortedRotationsAccelerated(of: block.bytes)
+                            : BurrowsWheelerTransform.sortedRotations(of: block.bytes)
                         var origPtr: Int32 = 0
                         for (i, p) in ptr.enumerated() where p == 0 { origPtr = Int32(i); break }
                         w.writeBits(24, UInt32(origPtr))

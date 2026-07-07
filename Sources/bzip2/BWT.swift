@@ -96,6 +96,16 @@ enum BurrowsWheelerTransform {
         return sa
     }
 
+    /// Same contract as `sortedRotations(of:)`, but tries the GPU-backed
+    /// suffix sort in `SuffixArrayGPU` first (see ADR-0007) and falls back
+    /// to the CPU path whenever the GPU path declines (unavailable, below
+    /// its size threshold, or any runtime failure). Always produces the
+    /// same output as `sortedRotations(of:)` -- GPU use is purely a
+    /// speedup, never a behavior change.
+    static func sortedRotationsAccelerated(of block: [UInt8]) -> [Int32] {
+        SuffixArrayGPU.sortedRotations(of: block) ?? sortedRotations(of: block)
+    }
+
     /// Inverse BWT, mirroring the "FAST" path of `decompress.c`: given the
     /// `L` column (the decoded MTF/RLE2 output, `l[i]` = last-column byte of
     /// the `i`-th smallest rotation) and `origPtr` (the row index, in that

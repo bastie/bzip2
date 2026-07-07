@@ -17,7 +17,7 @@
 
 import Foundation
 
-enum OperationMode {
+enum OperationMode: Equatable {
     case compress
     case decompress
     case test
@@ -31,6 +31,7 @@ struct CLIOptions {
     var verbose = false
     var quiet = false
     var level = 9
+    var useGPU = false
     var files: [String] = []
 }
 
@@ -60,7 +61,14 @@ struct BZip2CLI {
         }
     }
 
-    static func run(_ args: [String]) async throws {
+    /// Parses CLI arguments into `CLIOptions`. Returns `nil` if a help flag
+    /// (`-h`/`--help`) was seen, meaning the caller should just print usage
+    /// and do nothing else -- everything else about argument parsing
+    /// (flags, combined short-flag bundles like `-dkf`, block-size digits,
+    /// file list) lives here so it can be exercised directly from
+    /// `CLIOptionsTests` via `@testable import`, without needing a live
+    /// stdin or filesystem the way running the whole CLI would.
+    static func parseOptions(_ args: [String]) throws -> CLIOptions? {
         var opts = CLIOptions()
         let invokedAsUnzip = (CommandLine.arguments.first.map { ($0 as NSString).lastPathComponent } == "bunzip2")
         if invokedAsUnzip { opts.mode = .decompress }
@@ -81,9 +89,9 @@ struct BZip2CLI {
                 opts.level = Int(a.dropFirst())!
             case "--best": opts.level = 9
             case "--fast": opts.level = 1
+            case "--gpu": opts.useGPU = true
             case "-h", "--help":
-                printUsage()
-                return
+                return nil
             default:
                 if a.hasPrefix("-") && a != "-" {
                     // Combined short flags, e.g. "-dkf"
@@ -111,6 +119,14 @@ struct BZip2CLI {
             }
             i += 1
         }
+        return opts
+    }
+
+    static func run(_ args: [String]) async throws {
+        guard let opts = try parseOptions(args) else {
+            printUsage()
+            return
+        }
 
         if opts.files.isEmpty {
             try await processStream(opts: opts, input: FileHandle.standardInput.readDataToEndOfFile(), sourceName: "(stdin)")
@@ -135,7 +151,7 @@ struct BZip2CLI {
             if !opts.force && !opts.stdout && fm.fileExists(atPath: outPath) {
                 throw CLIError.usage("Output file \(outPath) already exists.")
             }
-            let compressed = await BZip2.compress([UInt8](data), level: opts.level)
+            let compressed = await BZip2.compress([UInt8](data), level: opts.level, useGPU: opts.useGPU)
             try writeOutput(compressed, to: opts.stdout ? nil : outPath)
             if opts.verbose {
                 let ratio = data.isEmpty ? 0 : Double(compressed.count) / Double(data.count)
@@ -171,7 +187,7 @@ struct BZip2CLI {
     private static func processStream(opts: CLIOptions, input: Data, sourceName: String) async throws {
         switch opts.mode {
         case .compress:
-            let compressed = await BZip2.compress([UInt8](input), level: opts.level)
+            let compressed = await BZip2.compress([UInt8](input), level: opts.level, useGPU: opts.useGPU)
             try writeOutput(compressed, to: nil)
         case .decompress:
             let decompressed = try BZip2.decompress([UInt8](input))
@@ -204,6 +220,9 @@ struct BZip2CLI {
           -v --verbose       print compression ratio
           -q --quiet         suppress non-essential messages
           -1 .. -9           set block size to 100k .. 900k (default 9)
+          --gpu              accelerate the BWT suffix sort on the GPU when
+                              available (see ADR-0007); output is identical
+                              to the CPU path either way
           -h --help          this help
         """)
     }
