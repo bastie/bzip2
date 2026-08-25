@@ -47,6 +47,8 @@
 // speedup, never a change in output.
 
 #if canImport(MetalPerformanceShadersGraph)
+import Dispatch // DispatchSemaphore, for `gpuGate` below
+import Foundation // autoreleasepool
 import Metal
 import MetalPerformanceShadersGraph
 
@@ -63,13 +65,50 @@ enum SuffixArrayGPU {
 
     private static let device = MTLCreateSystemDefaultDevice()
 
+    /// Bounds, rather than fully serializes, concurrent access to the GPU
+    /// path across `BZip2Stream`'s lane pool (ADR-0010). The original
+    /// (pre-ADR-0007-revision) shape let every lane call into
+    /// `SuffixArrayGPU` at once with **no** throttling at all -- fast
+    /// when it worked, but on a real multi-hundred-block file (e.g.
+    /// `enwik9` at level 9) that meant one command buffer per lane per
+    /// round, all in flight simultaneously, which exhausted the GPU's
+    /// command-buffer/memory budget (`Insufficient Memory
+    /// (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)`) and
+    /// crashed the whole process with an unrecoverable Objective-C
+    /// assertion (`MPSNDArray initWithDevice:... device may not be nil`)
+    /// that Swift cannot catch or fall back from.
+    ///
+    /// A hard single-slot lock (this file's first fix for that crash)
+    /// does stop the crash, but it was measurably *slower* than not
+    /// using `--gpu` at all: it collapses all GPU work to one block at a
+    /// time, so the lane holding it can't overlap its own dispatch
+    /// latency against any other lane's GPU work, and every other lane
+    /// is fully CPU-bound in the meantime anyway. A small *bounded*
+    /// concurrency limit is the middle ground: enough simultaneous
+    /// command-buffer streams to overlap dispatch/compute the way the
+    /// original unbounded version did, capped low enough that the GPU's
+    /// command-buffer/memory budget is never actually threatened.
+    ///
+    /// `gpuConcurrencyLimit` is a starting point, not a measured optimum
+    /// -- there is still no local Metal hardware available to profile
+    /// this against. If crashes return at this limit, lower it; if
+    /// there's GPU headroom to spare, raise it. `DispatchSemaphore.wait
+    /// (timeout: .now())` (a non-blocking "try-acquire") preserves the
+    /// same fallback contract the single-lock version had: a lane that
+    /// can't immediately get a slot falls straight back to the CPU path
+    /// for that one block (already fast -- see ADR-0008) rather than
+    /// blocking and serializing the lane pool behind GPU throughput.
+    /// Output is unaffected either way (GPU vs. CPU is decided per
+    /// block, and both are bit-identical by construction).
+    private static let gpuConcurrencyLimit = 6
+    private static let gpuGate = DispatchSemaphore(value: gpuConcurrencyLimit)
+
     /// One-time correctness probe, memoized. Verifies argSort orders keys
     /// with meaningful bits above position 31 correctly, which a naive or
     /// precision-losing implementation could get wrong while still
     /// "working" on small/low-valued test inputs.
     static let isAvailable: Bool = {
         guard let device else { return false }
-        let graph = MPSGraph()
         // Two keys that only differ above bit 31: if argSort silently
         // truncates to 32 bits or routes through a lossy float path, this
         // pair sorts the wrong way.
@@ -78,7 +117,7 @@ enum SuffixArrayGPU {
             (Int64(1) << 32) | 0xFFFF_FFFF,
         ]
         let expected: [Int32] = [1, 0] // key[1] < key[0]
-        guard let result = gpuArgSort(probe, graph: graph, device: device) else { return false }
+        guard let result = gpuArgSort(probe, device: device) else { return false }
         return result == expected
     }()
 
@@ -87,33 +126,64 @@ enum SuffixArrayGPU {
     /// Returns `nil` on any failure (no device, graph construction/
     /// execution error, unexpected output shape) so callers can fall back
     /// to the CPU path without crashing.
-    private static func gpuArgSort(_ keys: [Int64], graph: MPSGraph, device: MTLDevice) -> [Int32]? {
+    ///
+    /// A fresh `MPSGraph` is built *inside* this call, one per round,
+    /// rather than being passed in and reused across an entire block's
+    /// ~20 prefix-doubling rounds (the earlier shape): reusing one graph
+    /// meant every round permanently added a new placeholder+argSort
+    /// node to it that was never released until the whole block
+    /// finished, so a single block's graph grew for its entire
+    /// lifetime. Building fresh per call bounds each graph's lifetime,
+    /// and its retained resources, to a single round.
+    ///
+    /// The whole body runs inside an explicit `autoreleasepool`: this is
+    /// a command-line executable with no run loop to drain the
+    /// top-level autorelease pool between iterations, and this call runs
+    /// inside a tight loop (per round, per block, across every block in
+    /// the stream) that creates several Objective-C-bridged objects
+    /// (`MPSGraph`, `MPSGraphTensorData`, the `MTLBuffer`, the implicit
+    /// command queue/buffer `graph.run` creates). Without draining those
+    /// promptly, they accumulate for the entire process lifetime instead
+    /// of per round -- consistent with what was observed in practice on
+    /// a large multi-thousand-round real file: a growing wave of
+    /// "command buffer exited with error status" / "Insufficient
+    /// Memory" failures (preceded by repeated "Context leak detected,
+    /// CoreAnalytics returned false", macOS's own diagnostic for
+    /// exactly this kind of undrained-autorelease-pool growth) that
+    /// eventually crashed with an unrecoverable Objective-C assertion.
+    /// Draining after every single round keeps steady-state memory
+    /// bounded regardless of how many blocks or rounds the whole run
+    /// contains.
+    private static func gpuArgSort(_ keys: [Int64], device: MTLDevice) -> [Int32]? {
         let n = keys.count
         guard n > 0 else { return [] }
 
-        let shape: [NSNumber] = [NSNumber(value: n)]
-        let placeholder = graph.placeholder(shape: shape, dataType: .int64, name: nil)
-        let sorted = graph.argSort(placeholder, axis: 0, name: nil)
+        return autoreleasepool { () -> [Int32]? in
+            let graph = MPSGraph()
+            let shape: [NSNumber] = [NSNumber(value: n)]
+            let placeholder = graph.placeholder(shape: shape, dataType: .int64, name: nil)
+            let sorted = graph.argSort(placeholder, axis: 0, name: nil)
 
-        guard let buffer = device.makeBuffer(
-            bytes: keys,
-            length: n * MemoryLayout<Int64>.stride,
-            options: .storageModeShared
-        ) else { return nil }
+            guard let buffer = device.makeBuffer(
+                bytes: keys,
+                length: n * MemoryLayout<Int64>.stride,
+                options: .storageModeShared
+            ) else { return nil }
 
-        let descriptor = MPSGraphTensorData(buffer, shape: shape, dataType: .int64)
-        let feeds: [MPSGraphTensor: MPSGraphTensorData] = [placeholder: descriptor]
+            let descriptor = MPSGraphTensorData(buffer, shape: shape, dataType: .int64)
+            let feeds: [MPSGraphTensor: MPSGraphTensorData] = [placeholder: descriptor]
 
-        let results = graph.run(feeds: feeds, targetTensors: [sorted], targetOperations: nil)
-        guard let outData = results[sorted] else { return nil }
+            let results = graph.run(feeds: feeds, targetTensors: [sorted], targetOperations: nil)
+            guard let outData = results[sorted] else { return nil }
 
-        var out = [Int32](repeating: 0, count: n)
-        // argSort's output dtype tracks the input rank range; for n well
-        // under Int32.max it is int32.
-        out.withUnsafeMutableBytes { raw in
-            outData.mpsndarray().readBytes(raw.baseAddress!, strideBytes: nil)
+            var out = [Int32](repeating: 0, count: n)
+            // argSort's output dtype tracks the input rank range; for n
+            // well under Int32.max it is int32.
+            out.withUnsafeMutableBytes { raw in
+                outData.mpsndarray().readBytes(raw.baseAddress!, strideBytes: nil)
+            }
+            return out
         }
-        return out
     }
 
     /// Computes the sorted order of all `n` cyclic rotations of `block`,
@@ -132,7 +202,13 @@ enum SuffixArrayGPU {
         guard n >= threshold else { return nil }
         guard isAvailable, let device else { return nil }
 
-        let graph = MPSGraph()
+        // See `gpuGate`'s doc comment: at most `gpuConcurrencyLimit`
+        // blocks' GPU sorts run at a time, system-wide. If every slot is
+        // taken, decline immediately (falling back to the CPU path for
+        // this block) rather than blocking and serializing the lane
+        // pool behind the GPU.
+        guard gpuGate.wait(timeout: .now()) == .success else { return nil }
+        defer { gpuGate.signal() }
 
         // Dense-rank the initial alphabet (monotonic relabeling of the
         // used byte values to 0..<distinctCount): this doesn't change the
@@ -161,7 +237,7 @@ enum SuffixArrayGPU {
                 keys[i] = (Int64(rank[i]) << 32) | Int64(rank[i + Int(gap) - n])
             }
 
-            guard let sa32 = gpuArgSort(keys, graph: graph, device: device) else { return nil }
+            guard let sa32 = gpuArgSort(keys, device: device) else { return nil }
 
             @inline(__always)
             func cyclicRank(_ i: Int32, offset: Int32) -> Int32 {

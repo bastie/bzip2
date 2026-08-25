@@ -3,7 +3,7 @@
 // Licensed under the terms of the bzip2 license (see LICENSE file).
 
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 @Suite("CRC32", .serialized)
 struct CRC32Tests {

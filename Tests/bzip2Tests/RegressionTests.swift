@@ -3,7 +3,7 @@
 // Licensed under the terms of the bzip2 license (see LICENSE file).
 
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 /// Standing regression tests for the two real bugs found during the first
 /// build/verification pass (see the "Bugs found once a compiler ... became
@@ -78,5 +78,26 @@ struct RegressionTests {
         #expect(throws: (any Error).self) {
             _ = try BZip2.decompress(notBzip2)
         }
+    }
+
+    @Test("BWT counting sort: a small block that's still fully tied after one round must not crash (see ADR-0008)",
+          arguments: [1, 2, 3, 4, 8, 17])
+    func bwtCountingSortHandlesSingleBucketRound(size: Int) {
+        // Regression for a real crash: `sortedRotations(of:)`'s counting
+        // sort computes `range = rankRange - 1` (the max key value seen so
+        // far) and used it as the upper bound of a `ClosedRange`
+        // (`1...range`) for a prefix-sum loop. When a block is still
+        // entirely tied after a round (`rankRange == 1`, e.g. any small
+        // all-identical-byte block), `range == 0` made that `1...0` --
+        // Swift traps on `ClosedRange` construction with a reversed bound,
+        // crashing the whole process rather than throwing a catchable
+        // error. Every size here that's `>= 2` reproduces it directly for
+        // an all-'a' block; `size == 1` and a mixed-byte block are
+        // included so this also stands as a general small-block sanity
+        // check for the counting-sort rewrite.
+        let allSame = [UInt8](repeating: 0x61, count: size)
+        let ptr = BurrowsWheelerTransform.sortedRotations(of: allSame)
+        #expect(ptr.count == size)
+        #expect(Set(ptr) == Set(0..<Int32(size)))
     }
 }

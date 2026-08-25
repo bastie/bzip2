@@ -10,7 +10,7 @@ import Testing
 /// without touching stdin or the filesystem. `run(_:)` itself is
 /// unchanged in behavior -- this is a pure extraction -- so these tests
 /// are the regression guard for that refactor as much as for `--gpu`.
-@Suite("CLI argument parsing")
+@Suite("CLI argument parsing", .serialized)
 struct CLIOptionsTests {
 
     @Test("--gpu sets useGPU, everything else keeps its default")

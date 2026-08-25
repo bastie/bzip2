@@ -2,6 +2,16 @@
 
 This is a working **proof of value** port of original BZip2 code.
 
+## Compare User Time
+
+*User Time*, the time user wait for ending of process. 
+
+| BZip2          | Version             | enwik9.tar     |      % |
+| -------------- | ------------------- | -------------- | ------ |
+| 1.0.8          | original C          | 0:48,949       | 100.00 |
+| 1.0.8          | parallel Swift      | 0:42,478       |  86.78 |
+| 1.0.8          | parallel, GPU Swift | 0:33,695       |  68.84 |
+
 ## Goals
 
 0. Can an other AI write a good prompt for this task.
@@ -56,15 +66,31 @@ Maxmilian:enwik$ md5sum enwik9.tar.bz2
 Maxmilian:enwik$
 ```
 
-## Compare User Time
+## Library (`BZip2Core`)
 
-*User Time*, the time user wait for ending of process. 
+Besides the `bzip2` CLI, this package also builds a `BZip2Core` library
+product for other Swift projects:
 
-| BZip2          | Version             | enwik9.tar     |      % |
-| -------------- | ------------------- | -------------- | ------ |
-| 1.0.8          | original C          | 0:48,949       | 100.00 |
-| 1.0.8          | parallel Swift      | 0:42,478       |  86.78 |
-| 1.0.8          | parallel, GPU Swift | 0:33,695       |  68.84 |
+```swift
+.package(path: "../bsip2"), // or a git URL/tag once published
+```
+
+```swift
+.product(name: "BZip2Core", package: "bzip2")
+```
+
+```swift
+import BZip2Core
+
+let compressed = await BZip2.compress(data, level: .default, useGPU: true)
+let original = try BZip2.decompress(compressed)
+```
+
+`BZip2Core`'s public API is deliberately **not** a port of the original C
+`bzlib.h` interface (no `bz_stream`/`BZ2_bzCompress*` state machine) -- it's
+a Swift-idiomatic, whole-buffer `async`/`throws` API instead. See
+`LASTENHEFT-BZip2Core.md` for the requirements behind that decision and
+`ADR-0011` (in `Sources/BZip2Core/bzip2.docc/`) for the implementation.
 
 ## Version
 

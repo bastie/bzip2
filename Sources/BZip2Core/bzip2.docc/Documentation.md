@@ -1,8 +1,13 @@
-# ``bzip2``
+# ``BZip2Core``
 
 A pure Swift 6.3 reimplementation of bzip2 1.0.8 (`bsip2`), targeting
 bit-for-bit compatible `.bz2` compression and decompression with the
-reference C implementation.
+reference C implementation. `BZip2Core` is the library product other Swift
+projects depend on; the `bzip2` command-line tool (module `bzip2`, see
+`bzip2.swift`) is a thin `main` on top of it. See <doc:ADR-0011> and the
+Lastenheft at `LASTENHEFT-BZip2Core.md` for how the two are split and why
+the public API intentionally does not mirror the original C `bzlib.h`
+surface.
 
 ## Overview
 
@@ -44,6 +49,10 @@ ADRs so future maintainers (and the reference-compatibility test suite) know
 - <doc:ADR-0005>
 - <doc:ADR-0006>
 - <doc:ADR-0007>
+- <doc:ADR-0008>
+- <doc:ADR-0009>
+- <doc:ADR-0010>
+- <doc:ADR-0011>
 
 ### Core pipeline
 
@@ -57,3 +66,7 @@ ADRs so future maintainers (and the reference-compatibility test suite) know
 - ``BitReader``
 - ``BZip2CRC32``
 - ``SuffixArrayGPU``
+
+### Library surface (`BZip2Core` product)
+
+- ``BZip2Level``

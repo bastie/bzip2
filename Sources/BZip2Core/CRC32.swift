@@ -26,9 +26,27 @@
 /// let finalValue = crc.finalize()
 /// ```
 struct BZip2CRC32 {
-    /// Table equivalent to `BZ2_crc32Table` in crctable.c.
-    static let table: [UInt32] = {
-        var t = [UInt32](repeating: 0, count: 256)
+    /// Table equivalent to `BZ2_crc32Table` in crctable.c -- held as a
+    /// raw, bounds-check-free pointer allocated once (and never freed,
+    /// exactly like the reference's `static const UInt32
+    /// BZ2_crc32Table[256]` lives for the whole process) rather than a
+    /// Swift `Array`. `update(_:)` runs roughly once per input byte
+    /// across a whole compress (via `RLE1Encoder`), so this removes the
+    /// last bit of `Array` indexing machinery from the single hottest
+    /// per-byte call in the encoder. See ADR-0008.
+    ///
+    /// `nonisolated(unsafe)`: `UnsafePointer` isn't `Sendable` (the
+    /// compiler can't see that nothing downstream ever mutates through
+    /// it), so the strict-concurrency checker flags this `static let` as
+    /// potential shared mutable state across threads. It's actually safe:
+    /// the pointee is written exactly once, synchronously, inside this
+    /// `static let`'s own lazy initializer (which Swift guarantees runs at
+    /// most once, thread-safely, before any reader can observe `table`),
+    /// and every subsequent access anywhere in this file is a read-only
+    /// subscript. There is no path that mutates `buffer` after this
+    /// initializer returns.
+    private nonisolated(unsafe) static let table: UnsafePointer<UInt32> = {
+        let buffer = UnsafeMutablePointer<UInt32>.allocate(capacity: 256)
         for i in 0..<256 {
             var crc = UInt32(i) << 24
             for _ in 0..<8 {
@@ -38,9 +56,9 @@ struct BZip2CRC32 {
                     crc = crc << 1
                 }
             }
-            t[i] = crc
+            buffer[i] = crc
         }
-        return t
+        return UnsafePointer(buffer)
     }()
 
     /// Running CRC register. Matches `BZ_INITIALISE_CRC`.

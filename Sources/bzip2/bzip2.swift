@@ -14,8 +14,13 @@
 // is not a third-party/SPM dependency, so this keeps to the "pure Swift,
 // no external dependencies" constraint in spirit as well as in
 // `Package.swift`.
+//
+// `BZip2`/`BZip2Error` (compress/decompress core) now live in the
+// `BZip2Core` library target -- see <doc:ADR-0011> -- so this CLI target
+// depends on it and imports it like any other consumer would.
 
 import Foundation
+import BZip2Core
 
 enum OperationMode: Equatable {
     case compress

@@ -15,7 +15,11 @@
 // makes the container bit-for-bit compatible with the reference encoder.
 
 /// Errors surfaced while reading a bzip2 bitstream.
-enum BZip2Error: Error, CustomStringConvertible, Sendable {
+///
+/// Public because it crosses the `BZip2Core` library boundary: any
+/// `throws` call into ``BZip2`` can surface one of these to a consuming
+/// Swift project (see the Lastenheft / <doc:ADR-0011>).
+public enum BZip2Error: Error, CustomStringConvertible, Sendable {
     case notBzip2
     case unexpectedEndOfStream
     case badBlockHeader
@@ -27,7 +31,7 @@ enum BZip2Error: Error, CustomStringConvertible, Sendable {
     case ioError(String)
     case usageError(String)
 
-    var description: String {
+    public var description: String {
         switch self {
         case .notBzip2: return "input is not in bzip2 format (bad magic header)"
         case .unexpectedEndOfStream: return "unexpected end of compressed stream"
@@ -127,14 +131,42 @@ struct BitReader: Sendable {
         bsBuff = 0
     }
 
-    /// Matches `GET_BITS(lll,vvv,nnn)`: refill byte-by-byte until enough
-    /// live bits are buffered, then peel `n` bits off the top.
+    /// Matches `GET_BITS(lll,vvv,nnn)`: refill until enough live bits are
+    /// buffered, then peel `n` bits off the top.
+    ///
+    /// Refilling is batched (ADR-0010) rather than always looping one
+    /// byte at a time: when enough whole bytes are known to remain (the
+    /// overwhelmingly common case except right at end-of-stream), this
+    /// refills in one pass with a single upfront bounds check instead of
+    /// re-checking `pos < bytes.count` before every single byte. This
+    /// matters because `readBits` is called on the order of once per bit
+    /// of Huffman code probed during decode -- one of the hottest
+    /// functions in the whole decoder. Falls back to the original
+    /// byte-at-a-time loop (which still throws correctly) whenever the
+    /// fast path can't prove up front that enough bytes remain.
     mutating func readBits(_ n: Int32) throws -> UInt32 {
-        while bsLive < n {
-            guard pos < bytes.count else { throw BZip2Error.unexpectedEndOfStream }
-            bsBuff = (bsBuff << 8) | UInt32(bytes[pos])
-            pos += 1
-            bsLive += 8
+        if bsLive < n {
+            let bytesNeeded = Int((n - bsLive + 7) / 8)
+            if pos + bytesNeeded <= bytes.count {
+                var buff = bsBuff
+                var live = bsLive
+                var p = pos
+                for _ in 0..<bytesNeeded {
+                    buff = (buff << 8) | UInt32(bytes[p])
+                    p += 1
+                    live += 8
+                }
+                bsBuff = buff
+                bsLive = live
+                pos = p
+            } else {
+                while bsLive < n {
+                    guard pos < bytes.count else { throw BZip2Error.unexpectedEndOfStream }
+                    bsBuff = (bsBuff << 8) | UInt32(bytes[pos])
+                    pos += 1
+                    bsLive += 8
+                }
+            }
         }
         let v = (bsBuff >> (bsLive - n)) & ((1 << n) - 1)
         bsLive -= n
@@ -155,6 +187,32 @@ struct BitReader: Sendable {
         let c = try readBits(8)
         let d = try readBits(8)
         return (a << 24) | (b << 16) | (c << 8) | d
+    }
+
+    /// Non-destructively inspects up to `n` bits without consuming them --
+    /// unlike `readBits`, running out of input here is not an error: it
+    /// just means fewer bits are available than asked for (only possible
+    /// near the true end of the stream), reported via `available`. Used
+    /// by `BZip2BlockDecoder`'s table-driven Huffman fast path (ADR-0010)
+    /// to peek several bits at once and only actually consume however
+    /// many a matched code turned out to need.
+    mutating func peekBits(_ n: Int32) -> (value: UInt32, available: Int32) {
+        while bsLive < n, pos < bytes.count {
+            bsBuff = (bsBuff << 8) | UInt32(bytes[pos])
+            pos += 1
+            bsLive += 8
+        }
+        let available = min(n, bsLive)
+        guard available > 0 else { return (0, 0) }
+        let value = (bsBuff >> (bsLive - available)) & ((1 << available) - 1)
+        return (value, available)
+    }
+
+    /// Consumes `n` bits already known (via `peekBits`) to be buffered.
+    /// Only valid when a prior `peekBits(n)` on this reader (with no
+    /// intervening consuming call) reported at least `n` bits available.
+    mutating func dropBits(_ n: Int32) {
+        bsLive -= n
     }
 
     /// True once no more whole bytes remain and any partial byte in the

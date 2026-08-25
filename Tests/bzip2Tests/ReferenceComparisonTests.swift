@@ -4,7 +4,7 @@
 
 import Foundation
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 /// Cross-checks against the system `bzip2`/`bunzip2` binaries when present
 /// (e.g. `/usr/bin/bzip2` on macOS and most Linux distributions). These

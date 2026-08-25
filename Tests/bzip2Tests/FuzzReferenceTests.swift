@@ -3,7 +3,7 @@
 // Licensed under the terms of the bzip2 license (see LICENSE file).
 
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 /// Randomized fuzz testing against the reference `bzip2` binary, as called
 /// for in the project brief and tracked as an open item in ADR-0006. Uses a

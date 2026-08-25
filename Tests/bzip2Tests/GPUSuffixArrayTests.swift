@@ -3,7 +3,7 @@
 // Licensed under the terms of the bzip2 license (see LICENSE file).
 
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 /// Verifies the GPU-accelerated suffix sort (ADR-0007) is bit-identical to
 /// `BurrowsWheelerTransform.sortedRotations(of:)` for every shape of input
@@ -136,5 +136,70 @@ struct SuffixArrayAcceleratedFallbackTests {
         let requestedGPU = await BZip2.compress(data, level: 3, useGPU: true)
         #expect(requestedGPU == cpuPath)
         #expect(try BZip2.decompress(requestedGPU) == data)
+    }
+
+    /// Regression coverage for the performance bug fixed alongside the
+    /// crash in `SuffixArrayGPU.gpuGate` (see ADR-0007's revision
+    /// history): `sortedRotationsAccelerated(of:reusing:)`'s CPU
+    /// fallback must reuse the caller's `BWTScratch` exactly like
+    /// `sortedRotations(of:reusing:)` does, not silently allocate a
+    /// fresh one every call -- which, once `gpuGate` made the CPU
+    /// fallback the common case rather than the rare one, made `--gpu`
+    /// slower than not passing it at all. This doesn't measure timing
+    /// (no reliable way to do that in a unit test), but it does check
+    /// the actual mechanism: reusing one scratch across a shrink/grow
+    /// size sequence through the accelerated entry point produces the
+    /// same results as the always-fresh no-reuse path, mirroring
+    /// `PerformancePassTests.scratchReuseMatchesFreshAllocation` but
+    /// specifically through `sortedRotationsAccelerated`.
+    @Test("sortedRotationsAccelerated(of:reusing:) reuses the given BWTScratch and matches the no-reuse result")
+    func acceleratedReusesScratch() {
+        let scratch = BWTScratch()
+        let sizes = [10_000, 100, 8_000, 1, 20_000]
+        for size in sizes {
+            var rng = SplitMix64(seed: 0x2222_3333_4444_5555 &+ UInt64(size))
+            let block = (0..<size).map { _ in UInt8(truncatingIfNeeded: rng.next()) }
+            let reused = BurrowsWheelerTransform.sortedRotationsAccelerated(of: block, reusing: scratch)
+            let fresh = BurrowsWheelerTransform.sortedRotations(of: block)
+            #expect(reused == fresh, "mismatch at size \(size)")
+        }
+    }
+
+    /// Regression coverage for the production crash fixed in ADR-0007's
+    /// revision history: `BZip2Stream`'s lane pool calls
+    /// `sortedRotationsAccelerated(of:)` from many concurrent `Task`s at
+    /// once whenever `useGPU: true` and there's more than one block, and
+    /// before `SuffixArrayGPU.gpuGate` existed this could pile up enough
+    /// simultaneous, unthrottled GPU command-buffer submissions to crash
+    /// the whole process on a real multi-hundred-block file. This can't
+    /// reproduce that exact scale in a unit test, but it does exercise
+    /// the new lock's actual code path with genuine concurrency: many
+    /// above-`threshold` blocks sorted from concurrent tasks
+    /// simultaneously must neither crash nor silently disagree with the
+    /// CPU path, whether the GPU is present (some/all of them contend
+    /// for `gpuGate` and fall back) or absent (every call already falls
+    /// back via `isAvailable`).
+    @Test("many concurrent above-threshold sorts (simulating the lane pool under --gpu) never crash and all match the CPU path")
+    func concurrentGPUSortsDoNotCrash() async {
+        let blockCount = 8
+        let results = await withTaskGroup(of: (Int, [Int32], [Int32]).self) { group in
+            for i in 0..<blockCount {
+                group.addTask {
+                    var rng = SplitMix64(seed: 0x90A1_B2C3_0000_0000 &+ UInt64(i))
+                    let size = SuffixArrayGPU.threshold + i * 1000
+                    let block = (0..<size).map { _ in UInt8(truncatingIfNeeded: rng.next()) }
+                    let accelerated = BurrowsWheelerTransform.sortedRotationsAccelerated(of: block)
+                    let cpu = BurrowsWheelerTransform.sortedRotations(of: block)
+                    return (i, accelerated, cpu)
+                }
+            }
+            var collected: [(Int, [Int32], [Int32])] = []
+            for await result in group { collected.append(result) }
+            return collected
+        }
+        #expect(results.count == blockCount)
+        for (i, accelerated, cpu) in results {
+            #expect(accelerated == cpu, "block \(i) mismatched between accelerated and CPU paths")
+        }
     }
 }

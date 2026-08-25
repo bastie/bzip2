@@ -28,7 +28,7 @@ enum BZip2BlockEncoder {
 
     /// Port of `makeMaps_e` + `generateMTFValues`.
     static func generateMTFValues(ptr: [Int32], block: [UInt8], inUse: [Bool]) -> MTFResult {
-        var unseqToSeq = [UInt8](repeating: 0, count: 256)
+        var unseqToSeq = ContiguousArray<UInt8>(repeating: 0, count: 256)
         var nInUse = 0
         for i in 0..<256 where inUse[i] {
             unseqToSeq[i] = UInt8(nInUse)
@@ -36,13 +36,21 @@ enum BZip2BlockEncoder {
         }
 
         let EOB = Int32(nInUse + 1)
-        var mtfFreq = [Int32](repeating: 0, count: BZip2Constants.maxAlphaSize)
+        // `yy`/`mtfFreq` are read/written on *every* one of the up-to-
+        // 900,000 iterations of the loop below (the MTF shift is the
+        // single hottest per-byte operation in the whole encoder), and
+        // `ptr`/`block` are read once per iteration too -- all four are
+        // `ContiguousArray` so none of them pay for the bridging-capable
+        // path plain `Array` keeps available (see ADR-0008).
+        var mtfFreq = ContiguousArray<Int32>(repeating: 0, count: BZip2Constants.maxAlphaSize)
 
-        var yy = [UInt8](repeating: 0, count: 256)
+        var yy = ContiguousArray<UInt8>(repeating: 0, count: 256)
         for i in 0..<nInUse { yy[i] = UInt8(i) }
 
         let nblock = block.count
-        var mtfv = [UInt16]()
+        let ptrC = ContiguousArray(ptr)
+        let blockC = ContiguousArray(block)
+        var mtfv = ContiguousArray<UInt16>()
         mtfv.reserveCapacity(nblock + 1)
 
         var zPend: Int32 = 0
@@ -66,9 +74,9 @@ enum BZip2BlockEncoder {
         }
 
         for i in 0..<nblock {
-            var j = Int(ptr[i]) - 1
+            var j = Int(ptrC[i]) - 1
             if j < 0 { j += nblock }
-            let llI = unseqToSeq[Int(block[j])]
+            let llI = unseqToSeq[Int(blockC[j])]
 
             if yy[0] == llI {
                 zPend += 1
@@ -100,7 +108,7 @@ enum BZip2BlockEncoder {
         mtfv.append(UInt16(EOB))
         mtfFreq[Int(EOB)] += 1
 
-        return MTFResult(mtfv: mtfv, mtfFreq: mtfFreq, nInUse: nInUse, unseqToSeq: unseqToSeq, nMTF: mtfv.count)
+        return MTFResult(mtfv: Array(mtfv), mtfFreq: Array(mtfFreq), nInUse: nInUse, unseqToSeq: Array(unseqToSeq), nMTF: mtfv.count)
     }
 
     private static let lesserICost: UInt8 = 0
@@ -114,10 +122,20 @@ enum BZip2BlockEncoder {
     static func sendMTFValues(result: MTFResult, inUse: [Bool], writer: inout BitWriter) {
         let alphaSize = result.nInUse + 2
         let nMTF = result.nMTF
-        let mtfv = result.mtfv
+        let mtfv = ContiguousArray(result.mtfv)
         let mtfFreqAll = result.mtfFreq
+        let A = BZip2Constants.maxAlphaSize // row stride for every flattened [nGroups x maxAlphaSize] table below
 
-        var len = [[UInt8]](repeating: [UInt8](repeating: greaterICost, count: BZip2Constants.maxAlphaSize), count: BZip2Constants.nGroups)
+        // `len`/`code`/`rfreq` were `[[UInt8]]`/`[[Int32]]` (array-of-
+        // arrays): every `len[t][v]` access was two heap indirections plus
+        // two independent bounds checks/CoW-uniqueness checks, and this is
+        // read/written inside the `BZ_N_ITERS`(4)-times-repeated table
+        // refinement loop below *and* the final per-symbol bit-emission
+        // loop over the whole block. Flattened to single `ContiguousArray`
+        // buffers with manual `t * A + v` row-major indexing (ADR-0008):
+        // one indirection, one bounds check, no separate per-row storage
+        // to keep alive/uniquely-referenced.
+        var len = ContiguousArray<UInt8>(repeating: greaterICost, count: BZip2Constants.nGroups * A)
 
         var nGroups: Int
         if nMTF < 200 { nGroups = 2 }
@@ -146,7 +164,7 @@ enum BZip2BlockEncoder {
                 }
 
                 for v in 0..<alphaSize {
-                    len[nPart - 1][v] = (v >= gs && v <= ge) ? lesserICost : greaterICost
+                    len[(nPart - 1) * A + v] = (v >= gs && v <= ge) ? lesserICost : greaterICost
                 }
 
                 nPart -= 1
@@ -156,11 +174,21 @@ enum BZip2BlockEncoder {
         }
 
         var selector = [UInt8]()
-        var code = [[Int32]](repeating: [Int32](repeating: 0, count: BZip2Constants.maxAlphaSize), count: BZip2Constants.nGroups)
+        var code = ContiguousArray<Int32>(repeating: 0, count: BZip2Constants.nGroups * A)
+
+        // Scratch row buffers for `BZip2Huffman.makeCodeLengths`/
+        // `assignCodes`, which operate on one group's row at a time
+        // (`inout [UInt8]`/`[Int32]`, per ADR-0003/ADR-0006's "port
+        // literally" constraint on the Huffman code itself -- that API
+        // wasn't changed here). Copying one 258-entry row in and out is
+        // negligible next to the per-symbol loops below, which are what
+        // flattening `len`/`code`/`rfreq` actually targets.
+        var lenRow = [UInt8](repeating: 0, count: A)
+        var codeRow = [Int32](repeating: 0, count: A)
 
         // --- Iterate BZ_N_ITERS times to improve the tables ---
         for _ in 0..<BZip2Constants.nIters {
-            var rfreq = [[Int32]](repeating: [Int32](repeating: 0, count: BZip2Constants.maxAlphaSize), count: BZip2Constants.nGroups)
+            var rfreq = ContiguousArray<Int32>(repeating: 0, count: BZip2Constants.nGroups * A)
 
             selector.removeAll(keepingCapacity: true)
             var gs = 0
@@ -172,7 +200,7 @@ enum BZip2BlockEncoder {
                 for i in gs...ge {
                     let icv = Int(mtfv[i])
                     for t in 0..<nGroups {
-                        cost[t] += Int32(len[t][icv])
+                        cost[t] += Int32(len[t * A + icv])
                     }
                 }
 
@@ -185,14 +213,18 @@ enum BZip2BlockEncoder {
                 selector.append(UInt8(bt))
 
                 for i in gs...ge {
-                    rfreq[bt][Int(mtfv[i])] += 1
+                    rfreq[bt * A + Int(mtfv[i])] += 1
                 }
 
                 gs = ge + 1
             }
 
             for t in 0..<nGroups {
-                BZip2Huffman.makeCodeLengths(len: &len[t], freq: rfreq[t], alphaSize: alphaSize, maxLen: 17)
+                let rowBase = t * A
+                for v in 0..<A { lenRow[v] = len[rowBase + v] }
+                let freqRow = Array(rfreq[rowBase..<(rowBase + A)])
+                BZip2Huffman.makeCodeLengths(len: &lenRow, freq: freqRow, alphaSize: alphaSize, maxLen: 17)
+                for v in 0..<A { len[rowBase + v] = lenRow[v] }
             }
         }
 
@@ -219,14 +251,17 @@ enum BZip2BlockEncoder {
 
         // --- Assign actual Huffman codes ---
         for t in 0..<nGroups {
+            let rowBase = t * A
             var minLen: Int32 = 32
             var maxLen: Int32 = 0
             for i in 0..<alphaSize {
-                let l = Int32(len[t][i])
+                let l = Int32(len[rowBase + i])
                 if l > maxLen { maxLen = l }
                 if l < minLen { minLen = l }
             }
-            BZip2Huffman.assignCodes(code: &code[t], length: len[t], minLen: Int(minLen), maxLen: Int(maxLen), alphaSize: alphaSize)
+            for v in 0..<A { lenRow[v] = len[rowBase + v] }
+            BZip2Huffman.assignCodes(code: &codeRow, length: lenRow, minLen: Int(minLen), maxLen: Int(maxLen), alphaSize: alphaSize)
+            for v in 0..<A { code[rowBase + v] = codeRow[v] }
         }
 
         // --- Transmit the symbol-used mapping table ---
@@ -256,10 +291,11 @@ enum BZip2BlockEncoder {
 
         // --- Coding tables ---
         for t in 0..<nGroups {
-            var curr = Int32(len[t][0])
+            let rowBase = t * A
+            var curr = Int32(len[rowBase])
             writer.writeBits(5, UInt32(curr))
             for i in 0..<alphaSize {
-                let target = Int32(len[t][i])
+                let target = Int32(len[rowBase + i])
                 while curr < target { writer.writeBits(2, 2); curr += 1 }
                 while curr > target { writer.writeBits(2, 3); curr -= 1 }
                 writer.writeBits(1, 0)
@@ -267,15 +303,21 @@ enum BZip2BlockEncoder {
         }
 
         // --- Block data proper ---
+        // The hottest loop in the whole encoder: one iteration per MTF
+        // symbol in the block (up to ~900,000 at level 9). `len`/`code`
+        // being flat `ContiguousArray`s (rather than `[[UInt8]]`/`[[Int32]]`)
+        // means each access here is a single bounds-checked (checks elided
+        // under `-Ounchecked`, see ADR-0008) load from one contiguous
+        // buffer instead of two chained array indirections.
         var selCtr = 0
         var gs = 0
         while gs < nMTF {
             var ge = gs + BZip2Constants.groupSize - 1
             if ge >= nMTF { ge = nMTF - 1 }
-            let g = Int(selector[selCtr])
+            let rowBase = Int(selector[selCtr]) * A
             for i in gs...ge {
                 let icv = Int(mtfv[i])
-                writer.writeBits(Int32(len[g][icv]), UInt32(code[g][icv]))
+                writer.writeBits(Int32(len[rowBase + icv]), UInt32(code[rowBase + icv]))
             }
             gs = ge + 1
             selCtr += 1

@@ -3,7 +3,7 @@
 // Licensed under the terms of the bzip2 license (see LICENSE file).
 
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 @Suite("Round-trip: compress then decompress reproduces the input", .serialized)
 struct RoundTripTests {

@@ -42,12 +42,23 @@ enum BZip2Huffman {
         alphaSize: Int,
         maxLen: Int
     ) {
+        // This is called up to `BZ_N_ITERS`(4) x `nGroups`(<=6) = 24 times
+        // per block. `heap`/`weight`/`parent` used to be three fresh heap
+        // allocations *every call*; `withUnsafeTemporaryAllocation` gets
+        // the same fixed-size scratch storage from the stack (or a
+        // thread-local scratch buffer) for the duration of the closure
+        // instead, so none of the 24-per-block calls touch the heap
+        // allocator at all. See ADR-0008.
+        //
         // Nodes and heap entries run from 1; entry 0 is a sentinel, exactly
         // as in the C source, so we keep the C indexing rather than
         // "swiftify" it away and risk an off-by-one.
-        var heap = [Int32](repeating: 0, count: BZip2Constants.maxAlphaSize + 2)
-        var weight = [Int32](repeating: 0, count: BZip2Constants.maxAlphaSize * 2)
-        var parent = [Int32](repeating: 0, count: BZip2Constants.maxAlphaSize * 2)
+        withUnsafeTemporaryAllocation(of: Int32.self, capacity: BZip2Constants.maxAlphaSize + 2) { heap in
+        withUnsafeTemporaryAllocation(of: Int32.self, capacity: BZip2Constants.maxAlphaSize * 2) { weight in
+        withUnsafeTemporaryAllocation(of: Int32.self, capacity: BZip2Constants.maxAlphaSize * 2) { parent in
+        heap.initialize(repeating: 0)
+        weight.initialize(repeating: 0)
+        parent.initialize(repeating: 0)
 
         for i in 0..<alphaSize {
             weight[i + 1] = (freq[i] == 0 ? 1 : freq[i]) << 8
@@ -141,6 +152,7 @@ enum BZip2Huffman {
                 weight[i] = j << 8
             }
         }
+        }}}
     }
 
     /// Port of `BZ2_hbAssignCodes`.

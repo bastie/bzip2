@@ -2,6 +2,13 @@
 // Original bzip2 Copyright (c) 1996-2019 Julian R Seward. All rights reserved.
 // Licensed under the terms of the bzip2 license (see LICENSE file).
 
+// `Foundation` is used only for `ProcessInfo.processInfo.activeProcessorCount`
+// (sizing the lane pool below, ADR-0010) -- it ships with the Swift
+// toolchain itself, so this keeps to the "pure Swift, no external
+// dependencies" constraint in spirit as well as in `Package.swift`, the
+// same reasoning already applied to `Foundation`'s use in `bzip2.swift`.
+import Foundation
+
 /*-------------------------------------------------------------*/
 /*--- Stream-level orchestration: header/footer, block       ---*/
 /*--- splitting, multi-block concurrency                     ---*/
@@ -23,6 +30,18 @@
 // per-block bit buffers are spliced back together *in order* with
 // `BitWriter.drain(into:)`, which preserves bit-exact output because the
 // splice happens at the bit level, not the byte level.
+//
+// Concurrency, part 2 (ADR-0010): the fan-out below is a fixed-size pool
+// of "lanes" (one `Task` per lane, not one per block) rather than one
+// `Task` per block. Each lane owns a single `BWTScratch` (see `BWT.swift`)
+// that it reuses across every block *it* processes, since it processes
+// its assigned blocks strictly one at a time -- this turns what used to
+// be one fresh set of O(block size) BWT scratch allocations *per block*
+// into one set *per lane*, reused for the rest of the stream. Blocks are
+// striped across lanes (`block index % laneCount`) purely so each lane's
+// share of the total work is roughly even; which lane handles which block
+// has no bearing on output; the result array is written back by
+// `result.index` regardless of processing order, exactly as before.
 
 public enum BZip2 {
 
@@ -51,11 +70,24 @@ public enum BZip2 {
             var blockCRC: UInt32
             var inUse: [Bool]
         }
-        var pendingBlocks: [PendingBlock] = []
-        var rle = RLE1Encoder(input)
-        while let next = rle.nextBlock(maxBlockBytes: maxBlockBytes) {
-            pendingBlocks.append(PendingBlock(bytes: next.block, blockCRC: next.blockCRC, inUse: next.inUse))
-        }
+        // Built as a `let` (via an immediately-invoked closure), not a
+        // `var` mutated in place: the lane pool below captures
+        // `pendingBlocks` directly (each lane indexes into the whole
+        // array, rather than each task capturing its own one-block
+        // slice, as the previous one-task-per-block version did), and
+        // Swift's strict concurrency checker flags a `var` captured by
+        // multiple concurrently-running closures as a data-race risk even
+        // when -- as here -- every capture is read-only after this point.
+        // Finishing construction into a `let` before any task exists
+        // proves that to the compiler directly, without needing `nonisolated(unsafe)`.
+        let pendingBlocks: [PendingBlock] = {
+            var blocks: [PendingBlock] = []
+            var rle = RLE1Encoder(input)
+            while let next = rle.nextBlock(maxBlockBytes: maxBlockBytes) {
+                blocks.append(PendingBlock(bytes: next.block, blockCRC: next.blockCRC, inUse: next.inUse))
+            }
+            return blocks
+        }()
 
         // --- Concurrent per-block BWT + entropy coding ---
         struct EncodedBlock: Sendable {
@@ -66,30 +98,59 @@ public enum BZip2 {
 
         var encoded = [EncodedBlock?](repeating: nil, count: pendingBlocks.count)
         if !pendingBlocks.isEmpty {
-            await withTaskGroup(of: EncodedBlock.self) { group in
-                for (idx, block) in pendingBlocks.enumerated() {
+            // One lane per available core (never more lanes than blocks,
+            // no point idling extra lanes on a small file). Each lane
+            // gets its own `BWTScratch`, reused across every block striped
+            // to it -- see the file-level comment above and ADR-0010.
+            let laneCount = min(pendingBlocks.count, max(1, ProcessInfo.processInfo.activeProcessorCount))
+            await withTaskGroup(of: [EncodedBlock].self) { group in
+                for lane in 0..<laneCount {
                     group.addTask {
-                        var w = BitWriter()
-                        w.writeByte(0x31); w.writeByte(0x41); w.writeByte(0x59)
-                        w.writeByte(0x26); w.writeByte(0x53); w.writeByte(0x59)
-                        w.writeUInt32(block.blockCRC)
-                        w.writeBits(1, 0) // randomised bit: reference encoder never sets this
+                        let scratch = BWTScratch()
+                        var laneResults: [EncodedBlock] = []
+                        var idx = lane
+                        while idx < pendingBlocks.count {
+                            let block = pendingBlocks[idx]
+                            var w = BitWriter()
+                            w.writeByte(0x31); w.writeByte(0x41); w.writeByte(0x59)
+                            w.writeByte(0x26); w.writeByte(0x53); w.writeByte(0x59)
+                            w.writeUInt32(block.blockCRC)
+                            w.writeBits(1, 0) // randomised bit: reference encoder never sets this
 
-                        let ptr = useGPU
-                            ? BurrowsWheelerTransform.sortedRotationsAccelerated(of: block.bytes)
-                            : BurrowsWheelerTransform.sortedRotations(of: block.bytes)
-                        var origPtr: Int32 = 0
-                        for (i, p) in ptr.enumerated() where p == 0 { origPtr = Int32(i); break }
-                        w.writeBits(24, UInt32(origPtr))
+                            // Both paths thread this lane's own `scratch`
+                            // through to whichever code ends up doing the
+                            // CPU sort: `sortedRotationsAccelerated` only
+                            // actually reaches the GPU for one lane at a
+                            // time (see `SuffixArrayGPU.gpuGate`,
+                            // ADR-0007's revision history) -- every other
+                            // concurrently-running lane takes its CPU
+                            // fallback, and that fallback must reuse this
+                            // lane's scratch exactly like the non-GPU path
+                            // does, or ADR-0010's lane-pooled scratch reuse
+                            // is silently defeated for most blocks whenever
+                            // `--gpu` is passed (this was a real, measured
+                            // performance regression, not just a missed
+                            // optimization).
+                            let ptr = useGPU
+                                ? BurrowsWheelerTransform.sortedRotationsAccelerated(of: block.bytes, reusing: scratch)
+                                : BurrowsWheelerTransform.sortedRotations(of: block.bytes, reusing: scratch)
+                            var origPtr: Int32 = 0
+                            for (i, p) in ptr.enumerated() where p == 0 { origPtr = Int32(i); break }
+                            w.writeBits(24, UInt32(origPtr))
 
-                        let mtf = BZip2BlockEncoder.generateMTFValues(ptr: ptr, block: block.bytes, inUse: block.inUse)
-                        BZip2BlockEncoder.sendMTFValues(result: mtf, inUse: block.inUse, writer: &w)
+                            let mtf = BZip2BlockEncoder.generateMTFValues(ptr: ptr, block: block.bytes, inUse: block.inUse)
+                            BZip2BlockEncoder.sendMTFValues(result: mtf, inUse: block.inUse, writer: &w)
 
-                        return EncodedBlock(index: idx, writer: w, blockCRC: block.blockCRC)
+                            laneResults.append(EncodedBlock(index: idx, writer: w, blockCRC: block.blockCRC))
+                            idx += laneCount
+                        }
+                        return laneResults
                     }
                 }
-                for await result in group {
-                    encoded[result.index] = result
+                for await laneResults in group {
+                    for result in laneResults {
+                        encoded[result.index] = result
+                    }
                 }
             }
         }

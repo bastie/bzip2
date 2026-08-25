@@ -4,7 +4,7 @@
 
 import Foundation
 import Testing
-@testable import bzip2
+@testable import BZip2Core
 
 /// Validates against the real-world `.bz2` corpus checked into this
 /// project's `bzip2-tests/` directory (sibling of the `bsip2` package):
