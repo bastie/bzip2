@@ -53,7 +53,7 @@ struct CorpusTests {
     func roundTripsThroughOurEncoder(_ path: String) async throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let original = try BZip2.decompress([UInt8](data))
-        let recompressed = await BZip2.compress(original, level: 9)
+        let recompressed = try await BZip2.compress(original, level: 9)
         let decodedAgain = try BZip2.decompress(recompressed)
         #expect(decodedAgain == original)
     }

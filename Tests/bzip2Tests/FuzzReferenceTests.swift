@@ -74,7 +74,7 @@ struct FuzzReferenceTests {
           arguments: FuzzReferenceTests.fuzzCases())
     func fuzzCompress(_ testCase: (seed: UInt64, length: Int, shape: Shape, level: Int)) async throws {
         let data = FuzzReferenceTests.makeData(seed: testCase.seed, length: testCase.length, shape: testCase.shape)
-        let ours = await BZip2.compress(data, level: testCase.level)
+        let ours = try await BZip2.compress(data, level: testCase.level)
         let theirs = try ReferenceBinary.run(["-z", "-\(testCase.level)", "-c"], input: data)
         #expect(ours == theirs, "mismatch for seed=\(testCase.seed) length=\(testCase.length) shape=\(testCase.shape) level=\(testCase.level)")
     }
@@ -82,7 +82,7 @@ struct FuzzReferenceTests {
     @Test("multi-block random input compresses byte-identically to the reference binary")
     func fuzzMultiBlock() async throws {
         let data = FuzzReferenceTests.makeData(seed: 0xC0FF_EE00_1234_5678, length: 250_000, shape: .uniformRandom)
-        let ours = await BZip2.compress(data, level: 1)
+        let ours = try await BZip2.compress(data, level: 1)
         let theirs = try ReferenceBinary.run(["-z", "-1", "-c"], input: data)
         #expect(ours == theirs)
     }

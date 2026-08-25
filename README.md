@@ -82,15 +82,23 @@ product for other Swift projects:
 ```swift
 import BZip2Core
 
-let compressed = await BZip2.compress(data, level: .default, useGPU: true)
+let compressed = try await BZip2.compress(data, level: .default, strategy: .manyCoreGPU)
 let original = try BZip2.decompress(compressed)
 ```
+
+`strategy` (`BZip2ComputeStrategy`, see `ADR-0012`) picks between
+`.singleCore` (no concurrency), `.multiCore` (the default -- fans blocks
+out across available CPU cores), and `.manyCoreGPU` (also tries a GPU-
+accelerated suffix sort per block, throwing `BZip2Error.gpuUnavailable`
+if no usable GPU exists on the system at all -- check
+`BZip2ComputeStrategy.isManyCoreGPUAvailable` first to avoid that).
 
 `BZip2Core`'s public API is deliberately **not** a port of the original C
 `bzlib.h` interface (no `bz_stream`/`BZ2_bzCompress*` state machine) -- it's
 a Swift-idiomatic, whole-buffer `async`/`throws` API instead. See
 `LASTENHEFT-BZip2Core.md` for the requirements behind that decision and
-`ADR-0011` (in `Sources/BZip2Core/bzip2.docc/`) for the implementation.
+`ADR-0011`/`ADR-0012` (in `Sources/BZip2Core/bzip2.docc/`) for the
+implementation.
 
 ## Version
 

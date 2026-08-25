@@ -9,7 +9,7 @@ import Testing
 struct RoundTripTests {
 
     static func roundTrip(_ bytes: [UInt8], level: Int = 9) async throws {
-        let compressed = await BZip2.compress(bytes, level: level)
+        let compressed = try await BZip2.compress(bytes, level: level)
         let decompressed = try BZip2.decompress(compressed)
         #expect(decompressed == bytes)
     }

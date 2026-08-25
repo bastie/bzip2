@@ -58,7 +58,7 @@ struct PerformancePassTests {
         // BurrowsWheelerTransform in isolation.
         var rng = SplitMix64(seed: 0x9999_AAAA_BBBB_CCCC)
         let data = (0..<50_000).map { _ in UInt8(truncatingIfNeeded: rng.next()) }
-        let compressed = await BZip2.compress(data, level: 9)
+        let compressed = try await BZip2.compress(data, level: 9)
         let decompressed = try BZip2.decompress(compressed)
         #expect(decompressed == data)
     }

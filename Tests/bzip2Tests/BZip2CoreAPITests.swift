@@ -10,11 +10,11 @@ import Testing
 // `@testable` because it reaches into internal types (`RLE1Encoder`,
 // `BurrowsWheelerTransform`, `BWTScratch`, ...). This suite exists
 // specifically to exercise the public library surface added for the
-// `BZip2Core` product (see `LASTENHEFT-BZip2Core.md` and <doc:ADR-0011>)
-// exactly as an external Swift consumer would see it: if any symbol this
-// file uses were accidentally left non-`public`, this file fails to
-// *compile* (not just to pass), which `@testable` would silently paper
-// over.
+// `BZip2Core` product (see `LASTENHEFT-BZip2Core.md` and <doc:ADR-0011>/
+// <doc:ADR-0012>) exactly as an external Swift consumer would see it: if
+// any symbol this file uses were accidentally left non-`public`, this
+// file fails to *compile* (not just to pass), which `@testable` would
+// silently paper over.
 import BZip2Core
 
 @Suite("BZip2Core public API surface", .serialized)
@@ -42,10 +42,27 @@ struct BZip2CoreAPITests {
         }
     }
 
+    // MARK: - BZip2ComputeStrategy
+
+    @Test("BZip2ComputeStrategy has exactly the three documented cases")
+    func computeStrategyHasThreeCases() {
+        #expect(BZip2ComputeStrategy.allCases.count == 3)
+        #expect(BZip2ComputeStrategy.allCases.contains(.singleCore))
+        #expect(BZip2ComputeStrategy.allCases.contains(.multiCore))
+        #expect(BZip2ComputeStrategy.allCases.contains(.manyCoreGPU))
+    }
+
+    @Test("isManyCoreGPUAvailable is a stable, pure query -- doesn't itself throw or mutate anything observable")
+    func isManyCoreGPUAvailableIsStable() {
+        let first = BZip2ComputeStrategy.isManyCoreGPUAvailable
+        let second = BZip2ComputeStrategy.isManyCoreGPUAvailable
+        #expect(first == second)
+    }
+
     // MARK: - Data overloads: round-trip
 
-    static func roundTrip(_ data: Data, level: BZip2Level = .default, useGPU: Bool = false) async throws {
-        let compressed = await BZip2.compress(data, level: level, useGPU: useGPU)
+    static func roundTrip(_ data: Data, level: BZip2Level = .default, strategy: BZip2ComputeStrategy = .multiCore) async throws {
+        let compressed = try await BZip2.compress(data, level: level, strategy: strategy)
         let decompressed = try BZip2.decompress(compressed)
         #expect(decompressed == data)
     }
@@ -79,20 +96,34 @@ struct BZip2CoreAPITests {
         try await Self.roundTrip(Data(bytes), level: .level1)
     }
 
+    @Test("Data overload round-trip: .singleCore produces the exact same bytes as .multiCore")
+    func dataRoundTripSingleCoreMatchesMultiCore() async throws {
+        var rng = APITestsSplitMix64(seed: 0xFEED_FACE_0000_0001)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(300_000)
+        for _ in 0..<300_000 { bytes.append(UInt8(truncatingIfNeeded: rng.next())) }
+        let data = Data(bytes)
+
+        let single = try await BZip2.compress(data, level: .level1, strategy: .singleCore)
+        let multi = try await BZip2.compress(data, level: .level1, strategy: .multiCore)
+        #expect(single == multi)
+        #expect(try BZip2.decompress(single) == data)
+    }
+
     // MARK: - Data overload vs. [UInt8] core: must agree exactly
 
-    @Test("Data.compress produces byte-identical output to the [UInt8] core, same level/useGPU")
-    func dataCompressMatchesByteArrayCore() async {
+    @Test("Data.compress produces byte-identical output to the [UInt8] core, same level/strategy")
+    func dataCompressMatchesByteArrayCore() async throws {
         let bytes = Array("byte-array vs. Data overload must not diverge".utf8)
-        let viaBytes = await BZip2.compress(bytes, level: 6, useGPU: false)
-        let viaData = await BZip2.compress(Data(bytes), level: .level6, useGPU: false)
+        let viaBytes = try await BZip2.compress(bytes, level: 6, strategy: .singleCore)
+        let viaData = try await BZip2.compress(Data(bytes), level: .level6, strategy: .singleCore)
         #expect(Array(viaData) == viaBytes)
     }
 
     @Test("Data.decompress produces byte-identical output to the [UInt8] core")
     func dataDecompressMatchesByteArrayCore() async throws {
         let bytes = Array("round-trip through both API shapes must agree".utf8)
-        let compressed = await BZip2.compress(bytes, level: 9)
+        let compressed = try await BZip2.compress(bytes, level: 9)
 
         let viaBytes = try BZip2.decompress(compressed)
         let viaData = try BZip2.decompress(Data(compressed))
@@ -145,14 +176,52 @@ struct BZip2CoreAPITests {
     }
 
     @Test("a truncated real stream throws a BZip2Error, not a crash")
-    func decompressTruncatedStreamThrows() async {
-        let full = await BZip2.compress(Data(String(repeating: "abcdefgh", count: 5_000).utf8), level: .level1)
+    func decompressTruncatedStreamThrows() async throws {
+        let full = try await BZip2.compress(Data(String(repeating: "abcdefgh", count: 5_000).utf8), level: .level1)
         let truncated = Data(full.prefix(full.count / 2))
         do {
             _ = try BZip2.decompress(truncated)
             Issue.record("expected a BZip2Error on a truncated stream, but decompress(_:) did not throw")
         } catch is BZip2Error {
             // expected
+        } catch {
+            Issue.record("expected BZip2Error, got a different error type: \(error)")
+        }
+    }
+
+    // MARK: - .manyCoreGPU: either it round-trips and matches .multiCore,
+    //   or -- when no GPU exists on this system at all -- it throws
+    //   BZip2Error.gpuUnavailable up front rather than silently falling
+    //   back to CPU-only speed. Exactly one of the next two tests runs on
+    //   any given machine (see ADR-0012); together they cover both.
+
+    @Test(
+        "when a GPU is available: .manyCoreGPU round-trips and matches .multiCore",
+        .enabled(if: BZip2ComputeStrategy.isManyCoreGPUAvailable)
+    )
+    func manyCoreGPUMatchesMultiCoreWhenAvailable() async throws {
+        let data = Data("the quick brown fox jumps over the lazy dog, repeated. ".utf8)
+        let multi = try await BZip2.compress(data, level: .level3, strategy: .multiCore)
+        let gpu = try await BZip2.compress(data, level: .level3, strategy: .manyCoreGPU)
+        #expect(gpu == multi)
+        #expect(try BZip2.decompress(gpu) == data)
+    }
+
+    @Test(
+        "when no GPU is available: .manyCoreGPU throws BZip2Error.gpuUnavailable",
+        .enabled(if: !BZip2ComputeStrategy.isManyCoreGPUAvailable)
+    )
+    func manyCoreGPUThrowsWhenUnavailable() async {
+        let data = Data("the quick brown fox jumps over the lazy dog, repeated. ".utf8)
+        do {
+            _ = try await BZip2.compress(data, level: .level3, strategy: .manyCoreGPU)
+            Issue.record("expected BZip2Error.gpuUnavailable, but compress(strategy: .manyCoreGPU) did not throw")
+        } catch let error as BZip2Error {
+            if case .gpuUnavailable = error {
+                // expected
+            } else {
+                Issue.record("expected BZip2Error.gpuUnavailable, got \(error)")
+            }
         } catch {
             Issue.record("expected BZip2Error, got a different error type: \(error)")
         }

@@ -22,7 +22,7 @@ struct ReferenceComparisonTests {
         [UInt8](),
     ])
     func compressMatchesReference(_ bytes: [UInt8]) async throws {
-        let ours = await BZip2.compress(bytes, level: 9)
+        let ours = try await BZip2.compress(bytes, level: 9)
         let theirs = try ReferenceBinary.run(["-z", "-9", "-c"], input: bytes)
         #expect(ours == theirs)
     }
@@ -38,7 +38,7 @@ struct ReferenceComparisonTests {
     @Test("the reference decompressor reads files produced by us")
     func referenceDecompressesOurOutput() async throws {
         let original = Array("round trip the other way\n".utf8)
-        let compressed = await BZip2.compress(original, level: 9)
+        let compressed = try await BZip2.compress(original, level: 9)
         let decompressed = try ReferenceBinary.run(["-d", "-c"], input: compressed)
         #expect(decompressed == original)
     }

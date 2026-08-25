@@ -31,8 +31,9 @@ surface.
    and CRC combination, with per-block entropy coding fanned out across a
    `TaskGroup`; see <doc:ADR-0005>.
 7. **Optional GPU-accelerated suffix sort** (``SuffixArrayGPU``) -- an
-   opt-in (`useGPU:`/`--gpu`) accelerator for step 2's suffix sort on
-   Apple GPUs, bit-identical to the CPU path; see <doc:ADR-0007>.
+   opt-in (``BZip2ComputeStrategy/manyCoreGPU``/`--gpu`) accelerator for
+   step 2's suffix sort on Apple GPUs, bit-identical to the CPU path; see
+   <doc:ADR-0007> and <doc:ADR-0012>.
 
 The architecture decisions behind the less-obvious choices are recorded as
 ADRs so future maintainers (and the reference-compatibility test suite) know
@@ -53,6 +54,7 @@ ADRs so future maintainers (and the reference-compatibility test suite) know
 - <doc:ADR-0009>
 - <doc:ADR-0010>
 - <doc:ADR-0011>
+- <doc:ADR-0012>
 
 ### Core pipeline
 
@@ -70,3 +72,4 @@ ADRs so future maintainers (and the reference-compatibility test suite) know
 ### Library surface (`BZip2Core` product)
 
 - ``BZip2Level``
+- ``BZip2ComputeStrategy``

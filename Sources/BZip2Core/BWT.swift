@@ -231,7 +231,8 @@ enum BurrowsWheelerTransform {
     ///   ADR-0010). This matters a lot in practice: with `SuffixArrayGPU`'s
     ///   `gpuGate` (ADR-0007's revision history) allowing only one lane's
     ///   block to actually use the GPU at a time, *most* blocks in a
-    ///   `useGPU: true` run take this CPU fallback, not the GPU path. Before
+    ///   `strategy: .manyCoreGPU` run (formerly `useGPU: true`) take this CPU
+    ///   fallback, not the GPU path. Before
     ///   this parameter existed, every one of those fallback calls used
     ///   `sortedRotations(of:)` with no scratch at all -- a fresh set of
     ///   O(block size) allocations *per block*, silently undoing

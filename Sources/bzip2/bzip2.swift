@@ -36,7 +36,12 @@ struct CLIOptions {
     var verbose = false
     var quiet = false
     var level = 9
-    var useGPU = false
+    /// See `BZip2Core.BZip2ComputeStrategy` / ADR-0012. `--gpu` maps to
+    /// `.manyCoreGPU`; `--single-core`/`--multi-core` map to the other two
+    /// cases; the reference CLI's own default (before either flag existed)
+    /// was always the multi-core lane pool, so `.multiCore` stays this
+    /// struct's default too.
+    var strategy: BZip2ComputeStrategy = .multiCore
     var files: [String] = []
 }
 
@@ -94,7 +99,9 @@ struct BZip2CLI {
                 opts.level = Int(a.dropFirst())!
             case "--best": opts.level = 9
             case "--fast": opts.level = 1
-            case "--gpu": opts.useGPU = true
+            case "--gpu": opts.strategy = .manyCoreGPU
+            case "--single-core": opts.strategy = .singleCore
+            case "--multi-core": opts.strategy = .multiCore
             case "-h", "--help":
                 return nil
             default:
@@ -156,7 +163,7 @@ struct BZip2CLI {
             if !opts.force && !opts.stdout && fm.fileExists(atPath: outPath) {
                 throw CLIError.usage("Output file \(outPath) already exists.")
             }
-            let compressed = await BZip2.compress([UInt8](data), level: opts.level, useGPU: opts.useGPU)
+            let compressed = try await BZip2.compress([UInt8](data), level: opts.level, strategy: opts.strategy)
             try writeOutput(compressed, to: opts.stdout ? nil : outPath)
             if opts.verbose {
                 let ratio = data.isEmpty ? 0 : Double(compressed.count) / Double(data.count)
@@ -192,7 +199,7 @@ struct BZip2CLI {
     private static func processStream(opts: CLIOptions, input: Data, sourceName: String) async throws {
         switch opts.mode {
         case .compress:
-            let compressed = await BZip2.compress([UInt8](input), level: opts.level, useGPU: opts.useGPU)
+            let compressed = try await BZip2.compress([UInt8](input), level: opts.level, strategy: opts.strategy)
             try writeOutput(compressed, to: nil)
         case .decompress:
             let decompressed = try BZip2.decompress([UInt8](input))
@@ -225,9 +232,14 @@ struct BZip2CLI {
           -v --verbose       print compression ratio
           -q --quiet         suppress non-essential messages
           -1 .. -9           set block size to 100k .. 900k (default 9)
-          --gpu              accelerate the BWT suffix sort on the GPU when
-                              available (see ADR-0007); output is identical
-                              to the CPU path either way
+          --single-core      no concurrency at all; one block at a time
+          --multi-core       fan blocks out across available CPU cores
+                              (default; see ADR-0005/ADR-0010)
+          --gpu              like --multi-core, but also accelerate the BWT
+                              suffix sort on the GPU when available (see
+                              ADR-0007/ADR-0012); fails with an error if no
+                              usable GPU exists on this system. Output is
+                              identical to the CPU path either way.
           -h --help          this help
         """)
     }

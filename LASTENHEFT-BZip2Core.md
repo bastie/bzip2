@@ -32,14 +32,28 @@ Suffix-Sorts (siehe ADR-0007).
 2. Kompression und Dekompression eines vollständigen Byte-Puffers
    (`[UInt8]`/`Data`) zu einem bzw. aus einem gültigen `.bz2`-Strom.
 3. Blockgrößen-Auswahl entsprechend `-1` … `-9` des Originals.
-4. Optionale GPU-Beschleunigung (`useGPU`), mit transparentem,
-   bit-identischem Fallback auf die CPU, wie im bestehenden
-   `BZip2.compress(_:level:useGPU:)` bereits umgesetzt.
-5. Fehlerfälle (kein gültiges `.bz2`, CRC-Fehler, korrupte Blöcke) werden
-   über einen öffentlichen, swift-typischen Fehlertyp (`throws`) an den
-   Aufrufer gemeldet, nicht über Rückgabecodes.
-6. Das bestehende CLI-Werkzeug `bzip2` bleibt in Verhalten und Ausgabe
-   unverändert und nutzt intern dieselbe Bibliothek (keine Code-Duplizierung).
+4. Die Hardware-Nutzung für die blockweise Suffix-Sortierung ist über
+   einen expliziten, geschlossenen Enum-Parameter steuerbar --
+   `BZip2ComputeStrategy` mit den Fällen `.singleCore` (keine Nebenläufig-
+   keit), `.multiCore` (Standard; bestehender Lane-Pool über verfügbare
+   CPU-Kerne) und `.manyCoreGPU` (zusätzlich GPU-Beschleunigung, siehe
+   ADR-0007) -- statt eines rohen `useGPU: Bool`. Innerhalb eines
+   Systems mit GPU ist der Fallback pro Block weiterhin transparent und
+   bit-identisch (`.manyCoreGPU` fällt für einzelne, zu kleine oder gerade
+   ausgelastete Blöcke lautlos auf die CPU zurück). Ist auf dem System
+   überhaupt keine GPU vorhanden, wirft `.manyCoreGPU` stattdessen sofort
+   einen Fehler (`BZip2Error.gpuUnavailable`), statt unbemerkt mit
+   CPU-Geschwindigkeit weiterzulaufen -- siehe ADR-0012 für die
+   vollständige Begründung dieser bewussten Design-Entscheidung.
+5. Fehlerfälle (kein gültiges `.bz2`, CRC-Fehler, korrupte Blöcke,
+   angeforderte aber nicht verfügbare GPU) werden über einen
+   öffentlichen, swift-typischen Fehlertyp (`throws`) an den Aufrufer
+   gemeldet, nicht über Rückgabecodes.
+6. Das bestehende CLI-Werkzeug `bzip2` bleibt im Standardverhalten
+   (`--multi-core` implizit, wie zuvor) und in der Ausgabe unverändert
+   und nutzt intern dieselbe Bibliothek (keine Code-Duplizierung). Es
+   erhält passend zu Punkt 4 zusätzliche, rein additive Flags
+   (`--single-core`, `--multi-core` neben dem bestehenden `--gpu`).
 7. Die bestehende Testsuite bleibt lauffähig und deckt weiterhin dieselbe
    Logik ab, unabhängig davon, in welchem Zieltarget sie jetzt liegt.
 8. Die Architekturentscheidung wird wie der Rest des Projekts als ADR in
@@ -68,7 +82,7 @@ Suffix-Sorts (siehe ADR-0007).
   `BZ2_bzBuffToBuffCompress`/`BZ2_bzBuffToBuffDecompress` (C-typische
   `Int32`-Größenzeiger-Parameter statt Swift-Collections).
 - Stattdessen: eine `async`/`throws`-basierte, swift-idiomatische API
-  (`BZip2.compress(_:level:useGPU:) async -> Data`,
+  (`BZip2.compress(_:level:strategy:) async throws -> Data`,
   `BZip2.decompress(_:) throws -> Data`), ein geschlossener
   `BZip2Level`-Enum anstelle eines rohen `Int`-Parameters, und
   `Data`-Überladungen zusätzlich zu `[UInt8]`.
@@ -118,5 +132,15 @@ Form der Programmierschnittstelle, die es erzeugt.
    projektinterner Nachweis dafür ist bereits
    `Tests/bzip2Tests/BZip2CoreAPITests.swift` (kein `@testable import`),
    ersetzt aber nicht den Test in einem wirklich separaten Package.
-4. Das CLI-Verhalten von `bzip2` (Flags, Exit-Codes, Ausgabedateien) ist
-   gegenüber dem Stand vor dieser Änderung unverändert.
+4. Das CLI-Standardverhalten von `bzip2` (Flags, Exit-Codes, Ausgabedateien)
+   ist gegenüber dem Stand vor dieser Änderung unverändert; `--single-core`
+   und `--multi-core` sind neue, rein additive Flags (siehe Punkt 4 in
+   Abschnitt 3 und ADR-0012).
+5. `BZip2ComputeStrategy.manyCoreGPU` verhält sich korrekt in beiden
+   Fällen: liefert auf einem System mit GPU bit-identische Ergebnisse zu
+   `.multiCore`, und wirft auf einem System ganz ohne GPU
+   `BZip2Error.gpuUnavailable`. Da `swift test` auf genau einer der beiden
+   Umgebungen läuft, deckt `GPUSuffixArrayTests`/`BZip2CoreAPITests`
+   jeweils nur den zur laufenden Maschine passenden, `.enabled(if:)`-
+   gegateten Testfall ab -- beide Code-Pfade müssen dennoch fehlerfrei
+   kompilieren.

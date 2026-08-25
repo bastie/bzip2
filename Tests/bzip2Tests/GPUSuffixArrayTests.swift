@@ -63,14 +63,14 @@ struct GPUSuffixArrayTests {
         #expect(gpu == cpu)
     }
 
-    @Test("full compress round-trip with --gpu-equivalent useGPU:true matches the CPU-path compressor output")
+    @Test("full compress round-trip with .manyCoreGPU matches the .multiCore compressor output")
     func compressUsesGPUAndStillRoundTrips() async throws {
         var rng = SplitMix64(seed: 0x1357_9BDF_2468_ACE0)
         var data = [UInt8](repeating: 0, count: 400_000)
         for i in 0..<data.count { data[i] = UInt8(truncatingIfNeeded: rng.next()) }
 
-        let cpuPath = await BZip2.compress(data, level: 9, useGPU: false)
-        let gpuPath = await BZip2.compress(data, level: 9, useGPU: true)
+        let cpuPath = try await BZip2.compress(data, level: 9, strategy: .multiCore)
+        let gpuPath = try await BZip2.compress(data, level: 9, strategy: .manyCoreGPU)
         #expect(gpuPath == cpuPath)
 
         let decompressed = try BZip2.decompress(gpuPath)
@@ -129,13 +129,49 @@ struct SuffixArrayAcceleratedFallbackTests {
         #expect(accelerated == cpu)
     }
 
-    @Test("BZip2.compress(useGPU: true) round-trips and matches useGPU: false, regardless of GPU availability")
-    func compressUseGPUFallsBackSafely() async throws {
+    // `useGPU: true` used to fall back to the CPU path silently, machine-
+    // wide GPU absence included, so one unconditional test covered both
+    // outcomes at once. ADR-0012 changed that specifically for "no GPU at
+    // all": `.manyCoreGPU` now throws `BZip2Error.gpuUnavailable` up
+    // front instead. What's unconditional -- true on every machine,
+    // per-block gate/threshold declines included -- moved to
+    // `acceleratedMatchesCPU`/`acceleratedMatchesCPUOnPeriodicBlock`
+    // above and `acceleratedReusesScratch`/`concurrentGPUSortsDoNotCrash`
+    // below, none of which go through `BZip2.compress` at all. These two
+    // tests below are the machine-dependent split of the old single test,
+    // each `.enabled(if:)`-gated so exactly one of them actually runs on
+    // any given machine.
+
+    @Test(
+        "when a GPU is available: BZip2.compress(strategy: .manyCoreGPU) round-trips and matches .multiCore",
+        .enabled(if: BZip2ComputeStrategy.isManyCoreGPUAvailable)
+    )
+    func compressManyCoreGPUMatchesMultiCoreWhenAvailable() async throws {
         let data = Array("the quick brown fox jumps over the lazy dog, repeated many times. ".utf8)
-        let cpuPath = await BZip2.compress(data, level: 3, useGPU: false)
-        let requestedGPU = await BZip2.compress(data, level: 3, useGPU: true)
-        #expect(requestedGPU == cpuPath)
-        #expect(try BZip2.decompress(requestedGPU) == data)
+        let cpuPath = try await BZip2.compress(data, level: 3, strategy: .multiCore)
+        let gpuPath = try await BZip2.compress(data, level: 3, strategy: .manyCoreGPU)
+        #expect(gpuPath == cpuPath)
+        #expect(try BZip2.decompress(gpuPath) == data)
+    }
+
+    @Test(
+        "when no GPU is available: BZip2.compress(strategy: .manyCoreGPU) throws .gpuUnavailable, not a silent CPU fallback",
+        .enabled(if: !BZip2ComputeStrategy.isManyCoreGPUAvailable)
+    )
+    func compressManyCoreGPUThrowsWhenUnavailable() async {
+        let data = Array("the quick brown fox jumps over the lazy dog, repeated many times. ".utf8)
+        do {
+            _ = try await BZip2.compress(data, level: 3, strategy: .manyCoreGPU)
+            Issue.record("expected BZip2Error.gpuUnavailable, but compress(strategy: .manyCoreGPU) did not throw")
+        } catch let error as BZip2Error {
+            if case .gpuUnavailable = error {
+                // expected
+            } else {
+                Issue.record("expected BZip2Error.gpuUnavailable, got \(error)")
+            }
+        } catch {
+            Issue.record("expected BZip2Error, got a different error type: \(error)")
+        }
     }
 
     /// Regression coverage for the performance bug fixed alongside the
@@ -168,7 +204,7 @@ struct SuffixArrayAcceleratedFallbackTests {
     /// Regression coverage for the production crash fixed in ADR-0007's
     /// revision history: `BZip2Stream`'s lane pool calls
     /// `sortedRotationsAccelerated(of:)` from many concurrent `Task`s at
-    /// once whenever `useGPU: true` and there's more than one block, and
+    /// once whenever `strategy: .manyCoreGPU` (formerly `useGPU: true`) and there's more than one block, and
     /// before `SuffixArrayGPU.gpuGate` existed this could pile up enough
     /// simultaneous, unthrottled GPU command-buffer submissions to crash
     /// the whole process on a real multi-hundred-block file. This can't

@@ -30,6 +30,17 @@ public enum BZip2Error: Error, CustomStringConvertible, Sendable {
     case combinedCRCMismatch(expected: UInt32, got: UInt32)
     case ioError(String)
     case usageError(String)
+    /// ``BZip2ComputeStrategy/manyCoreGPU`` was requested, but no usable
+    /// GPU exists on this system (no Metal device, or the one-time
+    /// correctness probe in `SuffixArrayGPU.isAvailable` failed). Unlike
+    /// `.multiCore` vs. `.singleCore` -- which only affect how many CPU
+    /// cores are used, always available -- `.manyCoreGPU` names a
+    /// specific piece of hardware that may genuinely not exist, so
+    /// requesting it explicitly and silently getting CPU-only performance
+    /// instead would be a surprising, hard-to-notice regression. See
+    /// ``BZip2ComputeStrategy/isManyCoreGPUAvailable`` to check first
+    /// without risking this throw, and <doc:ADR-0012>.
+    case gpuUnavailable
 
     public var description: String {
         switch self {
@@ -43,6 +54,7 @@ public enum BZip2Error: Error, CustomStringConvertible, Sendable {
         case .combinedCRCMismatch(let e, let g): return String(format: "stream CRC mismatch: expected %08x got %08x", e, g)
         case .ioError(let m): return "I/O error: \(m)"
         case .usageError(let m): return m
+        case .gpuUnavailable: return "GPU-accelerated compression (.manyCoreGPU) was requested, but no usable GPU is available on this system"
         }
     }
 }

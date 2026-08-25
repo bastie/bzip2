@@ -21,7 +21,7 @@ struct RegressionTests {
         // inputs but produced a bitstream the reference decoder rejected
         // outright, and disagreed with our own decoder's recomputed CRC.
         let data = Array("hello, world\n".utf8)
-        let compressed = await BZip2.compress(data, level: 9)
+        let compressed = try await BZip2.compress(data, level: 9)
         let decompressed = try BZip2.decompress(compressed)
         #expect(decompressed == data)
     }
@@ -54,7 +54,7 @@ struct RegressionTests {
         data.append(contentsOf: [UInt8](repeating: 0x41, count: 10)) // run of 'A' crossing the cut
         for _ in 0..<500 { data.append(UInt8(truncatingIfNeeded: rng.next())) }
 
-        let compressed = await BZip2.compress(data, level: 1)
+        let compressed = try await BZip2.compress(data, level: 1)
         let decompressed = try BZip2.decompress(compressed)
         #expect(decompressed == data)
     }
@@ -66,7 +66,7 @@ struct RegressionTests {
         // still exits 0 with the correctly-decoded output. A malformed
         // *first* stream must still be a hard error (checked separately).
         let data = Array("gnu\n".utf8)
-        var compressed = await BZip2.compress(data, level: 9)
+        var compressed = try await BZip2.compress(data, level: 9)
         compressed.append(contentsOf: [0xDE, 0xAD, 0xBE, 0xEF])
         let decompressed = try BZip2.decompress(compressed)
         #expect(decompressed == data)
